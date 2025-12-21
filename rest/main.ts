@@ -1,14 +1,26 @@
 import express,  { type Request, type Response } from "express";
 import crypto from "node:crypto";
 import {RegistrationPayload} from "./types/RegistrationPayload.ts";
-import {DataSaveAction} from "./types/DataSaveAction.ts";
 import {Alphabet, Polybius} from "./lib/Polybius.ts";
 import {AuthSession} from "./types/AuthSession.ts";
 import {BlacklistEntity} from "./types/BlacklistEntity.ts";
+import type { AuthenticatedRequest } from "./types/JWTPayload.ts";
+import { ipBlockingMiddleware } from "./middleware/ipBlocking.ts";
+import { jwtAuthMiddleware } from "./middleware/jwtAuth.ts";
+import { validate } from "./middleware/validate.ts";
+import {
+  RegisterSchema,
+  LoginSchema,
+  RefreshTokenSchema,
+  SaveDataSchema,
+  LogoutSchema
+} from "./validation/schemas.ts";
+import * as JWTService from "./services/JWTService.ts";
 
 const app = express();
 
 app.use(express.json());
+app.use(ipBlockingMiddleware);
 
 class IncorrectPasswordError extends Error {}
 
@@ -107,6 +119,77 @@ class AuthRepository {
       user,
     }
   }
+
+  private async getSessions(): Promise<Array<AuthSession>> {
+    const sessions = await Deno.readTextFile('./storage/authSessions.json');
+    return JSON.parse(sessions) as Array<AuthSession>;
+  }
+
+  private async saveSessions(sessions: Array<AuthSession>): Promise<void> {
+    await Deno.writeTextFile('./storage/authSessions.json', JSON.stringify(sessions));
+  }
+
+  async storeRefreshToken(
+    sessionId: string,
+    userId: string,
+    tokenHash: string,
+    expiry: number
+  ): Promise<void> {
+    const sessions = await this.getSessions();
+    const session = sessions.find(s => s.id === sessionId);
+
+    if (!session) {
+      throw new Error("Session not found");
+    }
+
+    session.userId = userId;
+    session.refreshTokenHash = tokenHash;
+    session.refreshTokenExpiry = expiry;
+    session.status = 'authenticated';
+
+    await this.saveSessions(sessions);
+  }
+
+  async validateRefreshToken(
+    tokenHash: string
+  ): Promise<{ userId: string; sessionId: string } | null> {
+    const sessions = await this.getSessions();
+    const session = sessions.find(s =>
+      s.refreshTokenHash === tokenHash &&
+      s.refreshTokenExpiry !== undefined &&
+      s.refreshTokenExpiry > Date.now() &&
+      s.status === 'authenticated'
+    );
+
+    if (!session || !session.userId) {
+      return null;
+    }
+
+    return { userId: session.userId, sessionId: session.id };
+  }
+
+  async revokeRefreshToken(sessionId: string): Promise<void> {
+    const sessions = await this.getSessions();
+    const session = sessions.find(s => s.id === sessionId);
+
+    if (session) {
+      session.refreshTokenHash = undefined;
+      session.status = 'expired';
+      await this.saveSessions(sessions);
+    }
+  }
+
+  async revokeAllUserTokens(userId: string): Promise<void> {
+    const sessions = await this.getSessions();
+    const userSessions = sessions.filter(s => s.userId === userId);
+
+    userSessions.forEach(session => {
+      session.refreshTokenHash = undefined;
+      session.status = 'expired';
+    });
+
+    await this.saveSessions(sessions);
+  }
 }
 
 class DataRepository {
@@ -190,72 +273,140 @@ class DataRepository {
 const authRepository = new AuthRepository();
 const dataRepository = new DataRepository();
 
-app.post('/register', async (req: Request<any, any, RegistrationPayload>, res: Response) => {
-  const isAllowed = await authRepository.isAllowed(req.socket.remoteAddress!);
-
-  if (!isAllowed) {
-    return res.status(403).send({
-      error: "You are blocked",
-    })
-  }
-
-  const newUserId = authRepository.register({
+app.post('/register', validate(RegisterSchema), async (req: Request<any, any, RegistrationPayload>, res: Response) => {
+  const newUserId = await authRepository.register({
     name: req.body.name,
     password: req.body.password
   })
 
-  res.send({
-    status: "success",
+  res.json({
     id: newUserId,
   })
 })
 
-app.post('/login', async (req: Request<any, any, RegistrationPayload & {sessionId: string}>, res) => {
-  const isAllowed = await authRepository.isAllowed(req.socket.remoteAddress!);
-
-  if (!req.body.sessionId) {
-    return res.status(400).send({
-      error: "Invalid session.",
-    })
-  }
-
-  const session = await authRepository.getSession(req.body.sessionId);
-
-  if (!isAllowed || session.password_retries >= 3) {
-    await authRepository.blockIp(req.socket.remoteAddress!)
-
-    return res.status(403).send({
-      error: "You are blocked",
-    })
-  }
-
+app.post('/login', validate(LoginSchema), async (req: Request<any, any, RegistrationPayload & {sessionId: string}>, res: Response) => {
   try {
-    res.send(await authRepository.login({
-      name: req.body.name,
-      password: req.body.password
-    }))
-  } catch (err) {
-    switch (true) {
-      case err instanceof IncorrectPasswordError: {
-        return res.status(403).send(await authRepository.updateSessionRetriesCount(req.body.sessionId, session.password_retries + 1))
-      }
-      default: {
-        throw err;
-      }
+    const { name, password, sessionId } = req.body;
+    const session = await authRepository.getSession(sessionId);
+
+    if (session.password_retries >= 3) {
+      await authRepository.blockIp(req.socket.remoteAddress!);
+      return res.status(403).json({ error: "Too many attempts. IP blocked" });
     }
+
+    const loginResult = await authRepository.login({ name, password });
+    const accessToken = await JWTService.generateAccessToken(loginResult.user.id, loginResult.user.name);
+    const { token: refreshToken } = await JWTService.generateRefreshToken(loginResult.user.id, sessionId);
+    const refreshTokenHash = await JWTService.hashTokenSync(refreshToken);
+    const refreshExpiry = Date.now() + (7 * 24 * 60 * 60 * 1000);
+    await authRepository.storeRefreshToken(sessionId, loginResult.user.id, refreshTokenHash, refreshExpiry);
+
+    res.json({
+      user: {
+        id: loginResult.user.id,
+        name: loginResult.user.name
+      },
+      accessToken,
+      refreshToken,
+      expiresIn: 900,
+      tokenType: "Bearer"
+    });
+  } catch (err) {
+    if (err instanceof IncorrectPasswordError) {
+      const session = await authRepository.getSession(req.body.sessionId);
+      await authRepository.updateSessionRetriesCount(req.body.sessionId, session.password_retries + 1);
+      return res.status(401).json({ error: "Invalid credentials" });
+    }
+    throw err;
   }
 })
 
-app.post('/save-data', async (req: Request<any, any, DataSaveAction>, res) => {
-  res.send(await dataRepository.saveData(req.body.keyword, req.body.data))
+app.post('/refresh-token', validate(RefreshTokenSchema), async (req: Request, res: Response) => {
+  try {
+    const { refreshToken } = req.body;
+    const payload = await JWTService.verifyRefreshToken(refreshToken);
+
+    if (!payload) {
+      return res.status(401).json({ error: "Invalid or expired refresh token" });
+    }
+
+    const tokenHash = await JWTService.hashTokenSync(refreshToken);
+    const validation = await authRepository.validateRefreshToken(tokenHash);
+
+    if (!validation) {
+      return res.status(401).json({ error: "Refresh token revoked or expired" });
+    }
+
+    const users = JSON.parse(await Deno.readTextFile('./storage/users.json'));
+    const user = users.find((u: any) => u.id === validation.userId);
+
+    if (!user) {
+      return res.status(404).json({ error: "User not found" });
+    }
+
+    const newAccessToken = await JWTService.generateAccessToken(user.id, user.name);
+
+    res.json({
+      accessToken: newAccessToken,
+      expiresIn: 900,
+      tokenType: "Bearer"
+    });
+  } catch (error) {
+    console.error("Refresh token error:", error);
+    return res.status(500).json({ error: "Token refresh failed" });
+  }
 })
 
-app.post('/get-data', async (req: Request<any, any, Omit<DataSaveAction, 'data'> & { recordId: string }>, res) => {
-  res.send(await dataRepository.getData(req.body.keyword, req.body.recordId))
+app.post('/logout', jwtAuthMiddleware, validate(LogoutSchema), async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { refreshToken } = req.body;
+
+    if (refreshToken) {
+      const payload = await JWTService.verifyRefreshToken(refreshToken);
+      if (payload) {
+        await authRepository.revokeRefreshToken(payload.sessionId);
+      }
+    } else {
+      await authRepository.revokeAllUserTokens(req.user!.id);
+    }
+
+    res.json({ message: "Logged out successfully" });
+  } catch (error) {
+    console.error("Logout error:", error);
+    return res.status(500).json({ error: "Logout failed" });
+  }
 })
 
-app.post('/create-session', async (req: Request<any, any, any>, res) => {
-  res.send(await authRepository.createSession())
+app.post('/save-data', jwtAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { keyword, data } = req.body;
+    const result = await dataRepository.saveData(keyword, data);
+    res.json(result);
+  } catch (error) {
+    console.error("Save data error:", error);
+    return res.status(500).json({ error: "Failed to save data" });
+  }
+})
+
+app.post('/get-data', jwtAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+  try {
+    const { keyword, recordId } = req.body;
+    const result = await dataRepository.getData(keyword, recordId);
+    res.json(result);
+  } catch (error) {
+    console.error("Get data error:", error);
+    return res.status(500).json({ error: "Failed to retrieve data" });
+  }
+})
+
+app.post('/create-session', async (req: Request, res: Response) => {
+  try {
+    const session = await authRepository.createSession();
+    res.json(session);
+  } catch (error) {
+    console.error("Create session error:", error);
+    return res.status(500).json({ error: "Failed to create session" });
+  }
 })
 
 app.listen(3000, () => {
