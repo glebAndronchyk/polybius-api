@@ -1,34 +1,27 @@
-const languages = {
-    english: {
-        start: 65,
-        offset: 26,
-        exclude: [74],
-        include: [],
-    },
-    ukrainian: {
-        start: 0x0410,
-        offset: 0x042F - 0x0410 + 1,
-        include: [0x0490, 0x0404, 0x0407, 0x0406],
-        exclude: [0x042B, 0x042A , 0x042D],
-        similarities: [],
-    },
-}
-
 class Alphabet {
-    private readonly _alphabet: string[] = []
+    private _alphabet: string[] = []
 
     get alphabet() {
         return this._alphabet;
     }
 
-    constructor(start: number, offset: number, include: number[] = [], exclude: number[] = []) {
-        this._alphabet = Array.from({ length: offset }).map((_, i) => {
-            if (exclude.includes(start + i)) return '';
-            return String.fromCharCode(start + i)
-        }).filter(char => char)
+    constructor();
+    constructor(start: number, offset: number, include: number[], exclude: number[]);
+    constructor(start?: number, offset?: number, include: number[] = [], exclude: number[] = []) {
+        if (start && offset) {
+            this._alphabet = Array.from({ length: offset }).map((_, i) => {
+                if (exclude.includes(start + i)) return '';
+                return String.fromCharCode(start + i)
+            }).filter(char => char)
 
-        this._alphabet.push(...include.map(val => String.fromCharCode(val)));
+            this._alphabet.push(...include.map(val => String.fromCharCode(val)));
+        }
+    }
 
+    concat(a: Alphabet | string[]) {
+        this._alphabet = [...this._alphabet, ...(Array.isArray(a) ? a : a.alphabet)]
+
+        return this;
     }
 }
 
@@ -37,8 +30,6 @@ class Polybius {
 
     constructor(keyword: string, alphabet: string[]) {
         this._alphabet = this._rearrangeAlphabet(keyword, alphabet);
-
-        console.log(this._alphabet);
     }
 
     encode(phrase: string, out?: {
@@ -62,7 +53,6 @@ class Polybius {
                 coordinates.push([idx, x])
             })
         }
-        console.log({phrase});
         if (coordinates.length !== phrase.length) throw new Error('Polybius encoding not supported');
         const resultCoordinates: number[] = [];
 

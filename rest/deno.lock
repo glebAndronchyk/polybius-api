@@ -4,6 +4,7 @@
     "jsr:@std/assert@1": "1.0.16",
     "jsr:@std/internal@^1.0.12": "1.0.12",
     "npm:@eslint/js@9.36.0": "9.36.0",
+    "npm:@faker-js/faker@10.0.0": "10.0.0",
     "npm:@types/express@^5.0.6": "5.0.6",
     "npm:express@5.2.1": "5.2.1",
     "npm:express@^5.2.1": "5.2.1"
@@ -22,6 +23,9 @@
   "npm": {
     "@eslint/js@9.36.0": {
       "integrity": "sha512-uhCbYtYynH30iZErszX78U+nR3pJU3RHGQ57NXy5QupD4SBVwDeU8TNBy+MjMngc1UyIW9noKqsRqfjQTBU2dw=="
+    },
+    "@faker-js/faker@10.0.0": {
+      "integrity": "sha512-UollFEUkVXutsaP+Vndjxar40Gs5JL2HeLcl8xO1QAjJgOdhc3OmBFWyEylS+RddWaaBiAzH+5/17PLQJwDiLw=="
     },
     "@types/body-parser@1.19.6": {
       "integrity": "sha512-HLFeCYgz89uk22N5Qg3dvGvsv46B8GLvKKo1zKG4NybA8U2DiEO3w9lqGg29t/tfLRJpJ6iQxnVw4OnB7MoM9g==",

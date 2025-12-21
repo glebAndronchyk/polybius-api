@@ -17,7 +17,6 @@ export async function ipBlockingMiddleware(
       return res.status(400).json({ error: "Unable to determine client IP" });
     }
 
-    // Check blacklist
     const blackList = await Deno.readTextFile('./storage/blacklist.json');
     const jsonBlackList = JSON.parse(blackList) as Array<BlacklistEntity>;
 

@@ -1,13 +1,8 @@
 import { Response, NextFunction } from "npm:express@5.2.1";
 import type { AuthenticatedRequest } from "../types/JWTPayload.ts";
-import { extractTokenFromHeader, verifyAccessToken } from "../services/JWTService.ts";
+import * as AccessTokenService from "../services/AccessTokenService.ts";
 
-/**
- * Middleware to verify JWT access token
- * Requires valid Bearer token in Authorization header
- * Attaches user info to req.user on success
- */
-export async function jwtAuthMiddleware(
+export async function authMiddleware(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
@@ -19,21 +14,20 @@ export async function jwtAuthMiddleware(
       return res.status(401).json({ error: "Authorization header missing" });
     }
 
-    const token = extractTokenFromHeader(authHeader);
+    const token = AccessTokenService.extractTokenFromHeader(authHeader);
 
     if (!token) {
       return res.status(401).json({ error: "Invalid authorization format. Use: Bearer <token>" });
     }
 
-    const payload = await verifyAccessToken(token);
+    const payload = AccessTokenService.verifyAccessToken(token);
 
     if (!payload) {
       return res.status(401).json({ error: "Invalid or expired token" });
     }
 
-    // Attach user to request for downstream handlers
     req.user = {
-      id: payload.sub,
+      id: payload.userId,
       name: payload.name
     };
 

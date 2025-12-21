@@ -1,21 +1,20 @@
 import express,  { type Request, type Response } from "express";
 import crypto from "node:crypto";
 import {RegistrationPayload} from "./types/RegistrationPayload.ts";
-import {Alphabet, Polybius} from "./lib/Polybius.ts";
+import {Polybius} from "./lib/Polybius.ts";
 import {AuthSession} from "./types/AuthSession.ts";
 import {BlacklistEntity} from "./types/BlacklistEntity.ts";
 import type { AuthenticatedRequest } from "./types/JWTPayload.ts";
 import { ipBlockingMiddleware } from "./middleware/ipBlocking.ts";
-import { jwtAuthMiddleware } from "./middleware/jwtAuth.ts";
+import { authMiddleware } from "./middleware/authMiddleware.ts";
 import { validate } from "./middleware/validate.ts";
 import {
   RegisterSchema,
   LoginSchema,
-  RefreshTokenSchema,
-  SaveDataSchema,
   LogoutSchema
 } from "./validation/schemas.ts";
-import * as JWTService from "./services/JWTService.ts";
+import * as AccessTokenService from "./services/AccessTokenService.ts";
+import {encodingAlphabet} from "./singletones/encodingAlphabet.ts";
 
 const app = express();
 
@@ -42,15 +41,6 @@ class AuthRepository {
     const jsonBlackList = JSON.parse(blackList) as Array<BlacklistEntity>;
 
     await Deno.writeTextFile('./storage/blacklist.json', JSON.stringify([...jsonBlackList, { ip }]));
-  }
-
-  async isAllowed(ip: string) {
-    const blackList = await Deno.readTextFile('./storage/blacklist.json');
-    const jsonBlackList = JSON.parse(blackList) as Array<BlacklistEntity>;
-
-    const isAllowed = jsonBlackList.every(entry => entry.ip !== ip);
-
-    return { isAllowed }
   }
 
   async updateSessionRetriesCount(sessionId: string, count: number) {
@@ -128,73 +118,9 @@ class AuthRepository {
   private async saveSessions(sessions: Array<AuthSession>): Promise<void> {
     await Deno.writeTextFile('./storage/authSessions.json', JSON.stringify(sessions));
   }
-
-  async storeRefreshToken(
-    sessionId: string,
-    userId: string,
-    tokenHash: string,
-    expiry: number
-  ): Promise<void> {
-    const sessions = await this.getSessions();
-    const session = sessions.find(s => s.id === sessionId);
-
-    if (!session) {
-      throw new Error("Session not found");
-    }
-
-    session.userId = userId;
-    session.refreshTokenHash = tokenHash;
-    session.refreshTokenExpiry = expiry;
-    session.status = 'authenticated';
-
-    await this.saveSessions(sessions);
-  }
-
-  async validateRefreshToken(
-    tokenHash: string
-  ): Promise<{ userId: string; sessionId: string } | null> {
-    const sessions = await this.getSessions();
-    const session = sessions.find(s =>
-      s.refreshTokenHash === tokenHash &&
-      s.refreshTokenExpiry !== undefined &&
-      s.refreshTokenExpiry > Date.now() &&
-      s.status === 'authenticated'
-    );
-
-    if (!session || !session.userId) {
-      return null;
-    }
-
-    return { userId: session.userId, sessionId: session.id };
-  }
-
-  async revokeRefreshToken(sessionId: string): Promise<void> {
-    const sessions = await this.getSessions();
-    const session = sessions.find(s => s.id === sessionId);
-
-    if (session) {
-      session.refreshTokenHash = undefined;
-      session.status = 'expired';
-      await this.saveSessions(sessions);
-    }
-  }
-
-  async revokeAllUserTokens(userId: string): Promise<void> {
-    const sessions = await this.getSessions();
-    const userSessions = sessions.filter(s => s.userId === userId);
-
-    userSessions.forEach(session => {
-      session.refreshTokenHash = undefined;
-      session.status = 'expired';
-    });
-
-    await this.saveSessions(sessions);
-  }
 }
 
 class DataRepository {
-  private allowedCharsAlphabet: Alphabet = new Alphabet(65, 26, [], [74])
-
   async getData(keyword: string, recordId: string) {
     const records = await Deno.readTextFile('./storage/data.json');
     const jsonRecords = JSON.parse(records) as Array<any>;
@@ -209,12 +135,12 @@ class DataRepository {
 
     return {
       id: record.id,
-      data: this.deobfuscate(record.data, new Polybius(keyword, this.allowedCharsAlphabet.alphabet))
+      data: this.deobfuscate(record.data, new Polybius(keyword, encodingAlphabet.alphabet))
     }
   }
 
   async saveData(keyword: string, data: object) {
-    const encoder = new Polybius(keyword, this.allowedCharsAlphabet.alphabet)
+    const encoder = new Polybius(keyword, encodingAlphabet.alphabet)
     const recordId = crypto.randomUUID();
     const records = await Deno.readTextFile('./storage/data.json');
     const jsonRecords = JSON.parse(records) as Array<any>;
@@ -295,11 +221,7 @@ app.post('/login', validate(LoginSchema), async (req: Request<any, any, Registra
     }
 
     const loginResult = await authRepository.login({ name, password });
-    const accessToken = await JWTService.generateAccessToken(loginResult.user.id, loginResult.user.name);
-    const { token: refreshToken } = await JWTService.generateRefreshToken(loginResult.user.id, sessionId);
-    const refreshTokenHash = await JWTService.hashTokenSync(refreshToken);
-    const refreshExpiry = Date.now() + (7 * 24 * 60 * 60 * 1000);
-    await authRepository.storeRefreshToken(sessionId, loginResult.user.id, refreshTokenHash, refreshExpiry);
+    const accessToken = AccessTokenService.generateAccessToken(loginResult.user.id, loginResult.user.name);
 
     res.json({
       user: {
@@ -307,8 +229,6 @@ app.post('/login', validate(LoginSchema), async (req: Request<any, any, Registra
         name: loginResult.user.name
       },
       accessToken,
-      refreshToken,
-      expiresIn: 900,
       tokenType: "Bearer"
     });
   } catch (err) {
@@ -321,55 +241,8 @@ app.post('/login', validate(LoginSchema), async (req: Request<any, any, Registra
   }
 })
 
-app.post('/refresh-token', validate(RefreshTokenSchema), async (req: Request, res: Response) => {
+app.post('/logout', authMiddleware, validate(LogoutSchema), async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { refreshToken } = req.body;
-    const payload = await JWTService.verifyRefreshToken(refreshToken);
-
-    if (!payload) {
-      return res.status(401).json({ error: "Invalid or expired refresh token" });
-    }
-
-    const tokenHash = await JWTService.hashTokenSync(refreshToken);
-    const validation = await authRepository.validateRefreshToken(tokenHash);
-
-    if (!validation) {
-      return res.status(401).json({ error: "Refresh token revoked or expired" });
-    }
-
-    const users = JSON.parse(await Deno.readTextFile('./storage/users.json'));
-    const user = users.find((u: any) => u.id === validation.userId);
-
-    if (!user) {
-      return res.status(404).json({ error: "User not found" });
-    }
-
-    const newAccessToken = await JWTService.generateAccessToken(user.id, user.name);
-
-    res.json({
-      accessToken: newAccessToken,
-      expiresIn: 900,
-      tokenType: "Bearer"
-    });
-  } catch (error) {
-    console.error("Refresh token error:", error);
-    return res.status(500).json({ error: "Token refresh failed" });
-  }
-})
-
-app.post('/logout', jwtAuthMiddleware, validate(LogoutSchema), async (req: AuthenticatedRequest, res: Response) => {
-  try {
-    const { refreshToken } = req.body;
-
-    if (refreshToken) {
-      const payload = await JWTService.verifyRefreshToken(refreshToken);
-      if (payload) {
-        await authRepository.revokeRefreshToken(payload.sessionId);
-      }
-    } else {
-      await authRepository.revokeAllUserTokens(req.user!.id);
-    }
-
     res.json({ message: "Logged out successfully" });
   } catch (error) {
     console.error("Logout error:", error);
@@ -377,7 +250,7 @@ app.post('/logout', jwtAuthMiddleware, validate(LogoutSchema), async (req: Authe
   }
 })
 
-app.post('/save-data', jwtAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+app.post('/save-data', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { keyword, data } = req.body;
     const result = await dataRepository.saveData(keyword, data);
@@ -388,7 +261,7 @@ app.post('/save-data', jwtAuthMiddleware, async (req: AuthenticatedRequest, res:
   }
 })
 
-app.post('/get-data', jwtAuthMiddleware, async (req: AuthenticatedRequest, res: Response) => {
+app.post('/get-data', authMiddleware, async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { keyword, recordId } = req.body;
     const result = await dataRepository.getData(keyword, recordId);
